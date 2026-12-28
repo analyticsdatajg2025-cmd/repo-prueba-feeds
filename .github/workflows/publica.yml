@@ -230,7 +230,7 @@ jobs:
           # Worker que la app y el plan gratuito de Cloudflare da 100.000 consultas al día.
           # `tope_nube` lo sube solo para una corrida pedida a mano (cambio de marco con la caché de fotos vacía,
           # 2026-12-28): ~32.000 fotos entre las dos tiendas siguen dentro del límite diario. Nunca pasa de 20.000.
-          TOPE_NUBE_CORRIDA: 1500
+          TOPE_NUBE_CORRIDA: 150  # ensayo: 10 % del tope de producción, como el catálogo
           TOPE_PEDIDO: ${{ github.event.inputs.tope_nube }}
           REPASO_N: ${{ github.event.inputs.repaso }}
           SLUG: ${{ matrix.tarea.slug }}
