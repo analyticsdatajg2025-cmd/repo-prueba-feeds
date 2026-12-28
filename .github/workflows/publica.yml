@@ -1,0 +1,487 @@
+# Feeds a GitHub Pages: las piezas y el CSV viven en este mismo repo y se sirven por Pages.
+# En el repo va como .github/workflows/publica.yml (lo copia motor/armar-repo.js).
+#
+# Se acabó el ZIP: cada feed tiene una URL fija que se sobrescribe en cada corrida
+#   https://<dueño>.github.io/<repo>/<tienda>/<nombre>/feed.csv
+# Esa URL se pega UNA vez en el catálogo de Meta (o TikTok) y ya no se toca nunca más.
+#
+# Tres pasos, como en el sistema que ya lleva meses funcionando:
+#   recetas  → qué feeds tocan esta hora y en cuántas partes se reparte cada uno
+#   dibujar  → N máquinas en paralelo; cada una dibuja SOLO las piezas que faltan (caché = estado.json)
+#   unir     → una sola máquina junta las partes, escribe el CSV, poda y hace UN commit
+# Solo «unir» empuja: si empujaran las partes se pisarían entre ellas.
+#
+# Antes de la primera corrida: Settings > Pages > Source: Deploy from a branch, Branch: main, carpeta /docs.
+name: Feeds a Pages
+# Los repasos automáticos (job «repasar») se ven en la lista como «Repaso N: tienda/nombre».
+run-name: "${{ github.event.inputs.repaso && format('Repaso {0}: {1}', github.event.inputs.repaso, github.event.inputs.slug) || 'Feeds a Pages' }}"
+
+on:
+  schedule:
+    # Dos veces por hora a propósito: GitHub retrasa o se salta corridas programadas cuando está
+    # cargado (el 2026-09-23 disparó solo 3 de 24 en un día, a las :24, :32 y :14), así que la
+    # elección de qué toca ya no es «la hora exacta» sino «qué hora programada venció y todavía
+    # no se publicó» (ver el job recetas). Cada disparo de más cuesta segundos.
+    - cron: '0 * * * *'
+    - cron: '30 * * * *'
+  # «Actualizar ahora» desde el panel «Mis feeds»: el servidor local escribe auto/ahora.json con el
+  # feed pedido y empuja. Ese empujón dispara esta corrida al instante, sin secretos ni token.
+  push:
+    paths:
+      - 'auto/ahora.json'
+  workflow_dispatch:
+    inputs:
+      slug:
+        description: 'tienda/nombre, o varios separados por espacio (vacío = las que tocan esta hora)'
+        required: false
+      partes:
+        description: 'en cuántas partes repartir (vacío = lo que diga la receta)'
+        required: false
+      limite:
+        description: 'solo los primeros N productos (vacío = todo el catálogo). Para la primera prueba.'
+        required: false
+      repaso:
+        description: 'número de repaso automático (lo pone el job «repasar»; vacío = corrida normal)'
+        required: false
+      tope_nube:
+        description: 'tope de fotos por la nube en esta corrida (vacío = 1.500). Solo a mano, para un cambio de marco con la caché vacía; máximo 20.000.'
+        required: false
+
+# Para el commit de las piezas alcanza el token que GitHub da solo: no hace falta ningún secreto.
+permissions:
+  contents: write
+  actions: write  # el respaldo mira si viene otra corrida y «repasar» lanza el repaso siguiente
+
+# Nunca dos corridas a la vez sobre el mismo repo: la segunda espera, no pisa.
+concurrency:
+  group: publica-pages
+  cancel-in-progress: false
+
+jobs:
+  recetas:
+    runs-on: ubuntu-latest
+    outputs:
+      # Sin los feeds cuya copia de la tienda no pasó la revisión (paso «f»). Si ese paso se cayera por un
+      # error del propio script, queda la lista de «l» y las partes bajan el feed como antes.
+      matriz: ${{ steps.f.outputs.matriz || steps.l.outputs.matriz }}
+      feeds: ${{ steps.f.outputs.feeds || steps.l.outputs.feeds }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Las recetas y el historial de cada feed (para saber si la hora que venció ya se publicó).
+          # Sin cone: así entran solo esos JSON y no las decenas de miles de fotos de docs/.
+          sparse-checkout: |
+            auto/*
+            auto/recetas/*
+            auto/recetas/*/*
+            motor/*
+            docs/*/*/historial.json
+            docs/*/*/guardian.json
+          sparse-checkout-cone-mode: false
+      - id: l
+        env:
+          SLUG_MANUAL: ${{ github.event.inputs.slug }}
+          PARTES_MANUAL: ${{ github.event.inputs.partes }}
+          REPASO: ${{ github.event.inputs.repaso }}
+          EVENTO: ${{ github.event_name }}
+        run: |
+          export HORA=$(TZ=America/Lima date +%H:%M)
+          echo "Hora de Lima: $HORA"
+          node -e '
+            const fs = require("fs"), path = require("path");
+            const hora = process.env.HORA, manual = (process.env.SLUG_MANUAL || "").trim().split(/[\s,]+/).filter(Boolean);
+            const pManual = Number(process.env.PARTES_MANUAL) || 0;
+            // «Actualizar ahora»: auto/ahora.json trae los feeds pedidos desde el panel. Se atiende solo
+            // si el pedido es de hace menos de 6 h, para que un revert viejo no relance nada.
+            let ahora = null;
+            if (process.env.EVENTO === "push") {
+              try {
+                const p = JSON.parse(fs.readFileSync("auto/ahora.json", "utf8"));
+                const t = Date.parse(p.pedido);
+                if (Array.isArray(p.slugs) && p.slugs.length && t && Date.now() - t < 6 * 3600e3) ahora = new Set(p.slugs);
+                // `auto`: lo empujó el reloj de la nube por una hora vencida. Si el cron de GitHub ya la
+                // publicó, esta corrida no dibuja nada (abajo se vuelve a exigir que esté vencida).
+                if (ahora && p.auto) ahora.auto = true;
+              } catch { /* sin pedido: no corre nada */ }
+              if (!ahora) console.log("El empujón no trae ningún pedido vigente en auto/ahora.json");
+            }
+            // Una receta toca si alguna de sus horas (Lima, UTC-5 fijo: Perú no cambia de hora) venció
+            // hace menos de VENTANA y el feed no se publicó desde entonces (historial.json de docs/).
+            // Antes se exigía HORA === "07:00" exacta y GitHub casi nunca dispara en punto.
+            const VENTANA = 6 * 3600e3, ahoraMs = Date.now();
+            const [hh, mm] = hora.split(":").map(Number);
+            const limaHoy = new Date(ahoraMs + (-5 * 3600e3)); limaHoy.setUTCHours(hh, mm, 0, 0);
+            function vencida(slug, horas) {
+              let ultima = 0;
+              try { const h = JSON.parse(fs.readFileSync(path.join("docs", slug, "historial.json"), "utf8")); ultima = Date.parse((h.corridas || h)[0].cuando) || 0; } catch { /* nunca corrió */ }
+              for (const hm of horas) {
+                const [H, M] = String(hm).split(":").map(Number); if (isNaN(H) || isNaN(M)) continue;
+                const p = new Date(limaHoy); p.setUTCHours(H, M, 0, 0);
+                let prog = p.getTime() - (-5 * 3600e3);           // de vuelta a UTC real
+                if (prog > ahoraMs) prog -= 24 * 3600e3;            // la de hoy no llegó: vale la de ayer
+                if (ahoraMs - prog <= VENTANA && ultima < prog) { console.log(slug + ": venció " + hm + " y no se publicó desde entonces"); return true; }
+              }
+              return false;
+            }
+            const raiz = "auto/recetas", feeds = [], matriz = [];
+            for (const t of fs.existsSync(raiz) ? fs.readdirSync(raiz, { withFileTypes: true }) : []) {
+              if (!t.isDirectory()) continue;
+              for (const f of fs.readdirSync(path.join(raiz, t.name))) {
+                if (!f.endsWith(".json")) continue;
+                const slug = t.name + "/" + f.slice(0, -5);
+                let r; try { r = JSON.parse(fs.readFileSync(path.join(raiz, t.name, f), "utf8")); } catch { continue; }
+                if (manual.length) { if (!manual.includes(slug)) continue; }
+                else if (process.env.EVENTO === "push") {
+                  if (!ahora || !ahora.has(slug)) continue;
+                  if (ahora.auto && !vencida(slug, Array.isArray(r.horas) && r.horas.length ? r.horas : ["07:00", "15:00"])) continue;
+                }
+                else {
+                  if (r.activo === false) continue;
+                  const horas = Array.isArray(r.horas) && r.horas.length ? r.horas : ["07:00", "15:00"];
+                  if (!vencida(slug, horas)) continue;
+                }
+                // Tope de 20 jobs en paralelo en el plan gratuito; con 1 parte igual funciona (más lento).
+                // Un repaso dibuja solo lo pendiente: en 4 partes cada una tiene 375 de cupo de nube en vez
+                // de 93, y el cupo de la corrida (1.500) se aprovecha entero (I-17).
+                const de = process.env.REPASO ? 4 : Math.min(20, Math.max(1, pManual || Number(r.partes) || 8));
+                feeds.push({ slug, de });
+                for (let k = 0; k < de; k++) matriz.push({ slug, parte: k, de });
+              }
+            }
+            const salida = process.env.GITHUB_OUTPUT;
+            fs.appendFileSync(salida, "matriz=" + JSON.stringify(matriz) + "\n");
+            fs.appendFileSync(salida, "feeds=" + JSON.stringify(feeds) + "\n");
+            console.log(feeds.length ? feeds.map(f => f.slug + " en " + f.de + " partes").join("\n") : "Ninguna receta tiene una hora vencida sin publicar");
+          '
+      # Una sola lectura del feed de la tienda por corrida (I-18): se baja aquí, se revisa (que sea un feed,
+      # sin cachés en el camino, no más viejo que el de la corrida pasada) y todas las partes usan esta
+      # misma copia. Un feed cuya copia no pasa la revisión no se publica en esta corrida: queda el anterior.
+      - id: f
+        if: steps.l.outputs.matriz != '[]'
+        continue-on-error: true
+        env:
+          FEEDS: ${{ steps.l.outputs.feeds }}
+          MATRIZ: ${{ steps.l.outputs.matriz }}
+          PROXY_NUBE: https://mkt-sistemas.analytics-data-jg-2025.workers.dev/proxy
+        run: node motor/feed-ti.js "$RUNNER_TEMP/feeds-ti"
+      - name: Guardar la copia del feed para las partes
+        if: steps.f.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: feeds-ti
+          path: ${{ runner.temp }}/feeds-ti
+          retention-days: 1
+
+  dibujar:
+    needs: recetas
+    if: needs.recetas.outputs.matriz != '[]'
+    runs-on: ubuntu-latest
+    # 45 min, no 330. Una parte sana termina en minutos (12 hilos, y solo dibuja lo que falta);
+    # si una pasa de 45 es porque la tienda corto esa maquina, y lo util es que muera rapido para
+    # que `reintenta.yml` pida otra maquina, no que se quede cuatro horas en pie.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        tarea: ${{ fromJson(needs.recetas.outputs.matriz) }}
+    steps:
+      # Lo más importante de todo: la copia NO se trae docs/**/img/. Son decenas de miles de fotos
+      # y esta máquina no necesita ninguna: para saber qué ya existe le basta estado.json.
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            /*
+            !/docs/*/*/img/
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Fuentes (Arial se reemplaza por Liberation Sans, de las mismas medidas)
+        run: sudo apt-get install -y -qq fonts-liberation > /dev/null
+      # Caché de fotos originales (I-13): cada parte guarda las fotos que bajó y la próxima corrida las
+      # reusa, así un cambio de marco no le vuelve a pedir 17 mil fotos a la tienda (motor/servidor.js).
+      # La clave es por TIENDA, no por receta: las fotos son las mismas aunque el marco o el nombre del
+      # feed cambien, así un feed nuevo arranca con la caché llena. La segunda clave rescata las cachés
+      # que se guardaron por receta antes de este cambio.
+      - name: Clave de la caché
+        id: clave
+        env:
+          SLUG: ${{ matrix.tarea.slug }}
+        run: echo "tienda=${SLUG%%/*}" >> "$GITHUB_OUTPUT"
+      - name: Fotos ya bajadas antes
+        id: fotos
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/fotos
+          key: fotos-${{ steps.clave.outputs.tienda }}-${{ matrix.tarea.de }}-${{ matrix.tarea.parte }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            fotos-${{ steps.clave.outputs.tienda }}-${{ matrix.tarea.de }}-${{ matrix.tarea.parte }}-
+            fotos-${{ matrix.tarea.slug }}-${{ matrix.tarea.de }}-${{ matrix.tarea.parte }}-
+      - name: Contar la caché
+        run: echo "ANTES=$(ls '${{ runner.temp }}/fotos' 2>/dev/null | wc -l)" >> "$GITHUB_ENV"
+      - name: Copia única del feed (I-18)
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: feeds-ti
+          path: ${{ runner.temp }}/feeds-ti
+      - name: Dibujar
+        env:
+          LIMITE: ${{ github.event.inputs.limite }}
+          FEEDS_LOCAL: ${{ runner.temp }}/feeds-ti
+          # Si la tienda corta las fotos a esta máquina, se piden por la nube del sistema (motor/servidor.js).
+          PROXY_NUBE: https://mkt-sistemas.analytics-data-jg-2025.workers.dev/proxy
+          FOTOS_CACHE: ${{ runner.temp }}/fotos
+          # Tope de la nube (I-15): 1.500 intentos por corrida entre todas las partes. La nube es el mismo
+          # Worker que la app y el plan gratuito de Cloudflare da 100.000 consultas al día.
+          # `tope_nube` lo sube solo para una corrida pedida a mano (cambio de marco con la caché de fotos vacía,
+          # 2026-12-28): ~32.000 fotos entre las dos tiendas siguen dentro del límite diario. Nunca pasa de 20.000.
+          TOPE_NUBE_CORRIDA: 1500
+          TOPE_PEDIDO: ${{ github.event.inputs.tope_nube }}
+          REPASO_N: ${{ github.event.inputs.repaso }}
+          SLUG: ${{ matrix.tarea.slug }}
+          DE: ${{ matrix.tarea.de }}
+        run: |
+          t=$(printf '%s' "$TOPE_PEDIDO" | tr -cd '0-9'); [ -n "$t" ] && [ "$t" -gt 0 ] && TOPE_NUBE_CORRIDA=$(( t > 20000 ? 20000 : t ))
+          # Un repaso solo dibuja lo pendiente: su tope sale de cuántos productos faltan (1,3 por pendiente, de
+          # 1.500 a 20.000). En un día normal faltan pocos y no cambia nada; tras un cambio de marco con la caché
+          # vacía (2026-12-28) cada repaso con 1.500 sumaba 400-900 productos y el último 10 % tardó más de 1 h.
+          if [ -z "$t" ] && [ -n "$REPASO_N" ]; then
+            pend=$(node -e 'try{const h=JSON.parse(require("fs").readFileSync("docs/"+process.argv[1]+"/historial.json","utf8"));const u=(Array.isArray(h)?h:h.corridas||[])[0]||{};console.log((Number(u.atrasadas)||0)+(Number(u.originales)||0))}catch{console.log(0)}' "$SLUG")
+            p=$(( pend * 13 / 10 )); [ "$p" -gt 20000 ] && p=20000
+            [ "$p" -gt "$TOPE_NUBE_CORRIDA" ] && TOPE_NUBE_CORRIDA=$p
+            echo "Repaso con $pend pendientes"
+          fi
+          echo "Tope de nube de esta corrida: $TOPE_NUBE_CORRIDA"
+          export FOTOS_NUBE_MAX=$(( TOPE_NUBE_CORRIDA / (DE > 0 ? DE : 1) ))
+          # En un repaso los pendientes no caen parejos entre las partes (2026-12-28: casi todos en 1 de 4), y con
+          # el cupo partido en 4 esa parte se quedaba corta y hacía falta otro repaso. Cada parte puede usar el cupo
+          # entero: el gasto total sigue acotado por los pendientes, porque cada foto pendiente se pide una vez.
+          [ -n "$REPASO_N" ] && export FOTOS_NUBE_MAX=$TOPE_NUBE_CORRIDA
+          # Solo dígitos: lo que se escribe en el formulario nunca entra crudo en la línea de comandos.
+          # --plazo 20: la parte deja de dibujar a los 20 min y entrega lo hecho. Lo que faltó sale con su
+          # pieza anterior (mismo precio) o con la foto original, el feed se publica, y el repaso automático
+          # (reintenta.yml) sigue con lo pendiente en otras máquinas. Mejor publicar a los ~25 min y
+          # completar por tandas que esperar 45 min por una máquina lenta (I-11, I-15).
+          LIM=$(printf '%s' "$LIMITE" | tr -cd '0-9')
+          node motor/publica.js "${{ matrix.tarea.slug }}" --parte ${{ matrix.tarea.parte }} --de ${{ matrix.tarea.de }} --plazo 20 ${LIM:+--limite $LIM}
+      - name: Podar la caché (fotos de más de 30 días) y ver si creció
+        if: always()
+        run: |
+          d='${{ runner.temp }}/fotos'; [ -d "$d" ] || exit 0
+          find "$d" -type f -mtime +30 -delete
+          despues=$(ls "$d" | wc -l); echo "Caché de fotos: $ANTES archivos antes, $despues después"
+          # También se guarda si se usaron fotos de la caché: el uso les renueva la fecha (motor/servidor.js) y,
+          # sin guardar, la próxima corrida las volvería a ver con la fecha vieja y vencerían igual.
+          usadas=$(find "$d" -type f -mmin -180 | wc -l); echo "Fotos usadas o bajadas en esta corrida: $((usadas / 2))"
+          { [ "$despues" -gt "${ANTES:-0}" ] || [ "$usadas" -gt 0 ]; } && echo "GUARDAR_FOTOS=si" >> "$GITHUB_ENV" || true
+      - name: Guardar las fotos para la próxima corrida
+        if: always() && env.GUARDAR_FOTOS == 'si'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/fotos
+          key: fotos-${{ steps.clave.outputs.tienda }}-${{ matrix.tarea.de }}-${{ matrix.tarea.parte }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Guardar lo dibujado para el paso de unir
+        # OJO con README.md: upload-artifact recorta la carpeta común de lo que sube. Sin un archivo
+        # de la raíz, docs/<tienda>/<nombre>/ se pierde y al bajarlo las partes caen fuera de docs/.
+        uses: actions/upload-artifact@v4
+        with:
+          name: parte-${{ strategy.job-index }}
+          path: |
+            README.md
+            docs/*/*/img
+            docs/*/*/partes
+          if-no-files-found: error
+          retention-days: 1
+
+  unir:
+    needs: [recetas, dibujar]
+    if: ${{ always() && needs.recetas.outputs.matriz != '[]' && needs.dibujar.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      # Las piezas nuevas caen encima de docs/, junto a las que ya estaban.
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: parte-*
+          path: .
+          merge-multiple: true
+      - name: Copia única del feed (para anotar de cuándo es en el historial)
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: feeds-ti
+          path: ${{ runner.temp }}/feeds-ti
+      - name: Unir las partes y escribir el CSV
+        env:
+          FEEDS: ${{ needs.recetas.outputs.feeds }}
+          FEEDS_LOCAL: ${{ runner.temp }}/feeds-ti
+        run: |
+          echo "$FEEDS" | node -e '
+            let t = ""; process.stdin.on("data", d => t += d).on("end", () => {
+              for (const f of JSON.parse(t)) console.log(f.slug + " " + f.de);
+            });
+          ' > lista.txt
+          # Un feed que falla no frena a los demás: su error queda en su log (historial.json), se
+          # publica con el commit de abajo y al final el job sale en rojo igual.
+          fallo=0
+          while read -r slug de; do
+            node motor/publica.js "$slug" --unir --de "$de" || { echo "::error::$slug no se publicó (el motivo queda en su log de cambios)"; fallo=1; }
+          done < lista.txt
+          rm -f lista.txt
+          echo "FALLO_UNIR=$fallo" >> "$GITHUB_ENV"
+      - name: Subir en tandas (fotos primero, el CSV al final)
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          git add -A docs
+          git diff --cached --quiet && { echo "Nada cambió"; exit 0; }
+          git reset -q
+          # Lo que esta corrida escribió fuera de img/ (feed.csv, historial.json, estado.json, index.html)
+          # se guarda aparte. Si mientras subimos las fotos llega otro commit que toca esos archivos (el
+          # respaldo de una corrida cancelada, 2026-11-15), el autostash choca y antes se perdía la
+          # corrida entera: ahora el choque se resuelve con nuestra versión, que es la más nueva.
+          FIN="$RUNNER_TEMP/finales"; mkdir -p "$FIN"
+          git ls-files -m -o --exclude-standard -- docs | grep -v '/img/' | while read -r f; do mkdir -p "$FIN/$(dirname "$f")"; cp "$f" "$FIN/$f"; done
+          reponer() {
+            git diff --name-only --diff-filter=U | while read -r f; do
+              if [ -f "$FIN/$f" ]; then cp "$FIN/$f" "$f"; else git checkout --theirs -- "$f" 2>/dev/null || true; fi
+              git reset -q -- "$f"
+            done
+            git stash list | grep -q autostash && git stash drop -q || true
+          }
+          # Empujar 15 mil fotos tarda un minuto, y en ese minuto la Fabrica puede haber empujado
+          # una receta: GitHub rechaza con «cannot lock ref ... is at X but expected Y» y se perdia
+          # la corrida entera. Se reintenta: traer, reponer nuestro commit encima y volver a empujar.
+          empujar() {
+            for intento in 1 2 3 4 5; do
+              if git push origin "HEAD:${GITHUB_REF_NAME}"; then return 0; fi
+              echo "Push rechazado (intento $intento); me reengancho a lo que hay en GitHub"
+              sleep $((intento * 10))
+              git fetch origin "${GITHUB_REF_NAME}"
+              # --autostash: quedan tandas sin agregar todavía. -X theirs: si el respaldo sin marco llegó
+              # mientras tanto, gana lo de esta corrida (el feed con marco y precios de hoy).
+              git rebase --autostash -X theirs "origin/${GITHUB_REF_NAME}" || { git rebase --abort || true; git reset --hard "origin/${GITHUB_REF_NAME}"; return 1; }
+              git ls-files -u | grep -q . && { echo "El autostash chocó: gana lo de esta corrida"; reponer; }
+            done
+            echo "No se pudo empujar despues de 5 intentos"; return 1
+          }
+          # Un catálogo grande con todo nuevo pesa varios GB y GitHub corta ese push (HTTP 500).
+          # Las fotos nuevas suben en tandas de 6 mil; el CSV, el historial y las borradas van al
+          # final, así el feed nunca apunta a una foto que todavía no está en GitHub.
+          git ls-files -o --exclude-standard -- 'docs/*/*/img/*' > "$RUNNER_TEMP/nuevas.txt"
+          split -l 6000 "$RUNNER_TEMP/nuevas.txt" "$RUNNER_TEMP/tanda_" || true
+          n=0
+          for t in "$RUNNER_TEMP"/tanda_*; do
+            [ -s "$t" ] || continue
+            n=$((n + 1))
+            xargs -a "$t" -d '\n' git add --
+            git commit -q -m "Feeds a Pages: fotos, tanda $n"
+            empujar || exit 1
+          done
+          # Por si algún rebase dejó una versión ajena: el CSV, el historial y el estado son los de esta corrida.
+          (cd "$FIN" && find . -type f) | while read -r f; do cp "$FIN/$f" "${f#./}"; done
+          git add -A docs
+          git diff --cached --quiet && exit 0
+          git commit -m "Feeds a Pages: $(TZ=America/Lima date '+%Y-%m-%d %H:%M') (Lima)"
+          empujar || exit 1
+
+  # Repaso automático (I-11.3): si el feed quedó con productos pendientes (pieza vieja o foto original),
+  # esta misma corrida lanza la siguiente, hasta 6 seguidas. Antes lo hacía reintenta.yml con workflow_run,
+  # pero GitHub no encadena más de 3 niveles de workflow_run y nunca pasaba del repaso 1 (I-16).
+  repasar:
+    needs: [recetas, unir]
+    if: ${{ needs.recetas.outputs.matriz != '[]' && needs.unir.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: |
+            docs/*/*/historial.json
+          sparse-checkout-cone-mode: false
+      - name: Lanzar un repaso si quedaron productos pendientes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPASO: ${{ github.event.inputs.repaso }}
+        run: |
+          n=$(printf '%s' "$REPASO" | tr -cd '0-9'); n=${n:-0}
+          export DESDE=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}" --jq .run_started_at)
+          if [ "$n" -ge 6 ]; then echo "Ya van $n repasos seguidos: se deja para la próxima hora y queda en el reporte"; exit 0; fi
+          # Feeds que esta corrida publicó (entrada «Unir» posterior a su inicio) y siguen con pendientes.
+          node -e '
+            const fs = require("fs"), path = require("path"), desde = Date.parse(process.env.DESDE) || 0;
+            for (const t of fs.existsSync("docs") ? fs.readdirSync("docs") : []) for (const f of fs.readdirSync(path.join("docs", t))) {
+              let h; try { h = JSON.parse(fs.readFileSync(path.join("docs", t, f, "historial.json"), "utf8")); } catch { continue; }
+              h = (Array.isArray(h) ? h : h.corridas || []).slice().sort((a, b) => Date.parse(b.cuando) - Date.parse(a.cuando));
+              const u = h[0]; if (!u || u.paso !== "Unir" || Date.parse(u.cuando) < desde) continue;
+              const pend = (Number(u.atrasadas) || 0) + (Number(u.originales) || 0);
+              if (pend > 0) console.log(t + "/" + f + " " + pend);
+            }' > pendientes.txt
+          if [ ! -s pendientes.txt ]; then echo "Todo con la pieza de hoy: no hace falta repaso"; exit 0; fi
+          espera=$(( (n + 1) * 4 )); [ "$espera" -gt 15 ] && espera=15
+          # Muchos pendientes = cambio de marco: las fotos van por la nube (la tienda corta a GitHub igual) y
+          # esperar no ayuda, solo atrasa. La espera queda para los repasos chicos de un día normal.
+          total=$(awk '{s+=$2} END {print s+0}' pendientes.txt); [ "$total" -gt 500 ] && espera=0
+          echo "Pendientes:"; cat pendientes.txt
+          echo "Repaso $((n + 1)) en $espera min (espera para no castigar a la tienda)"; sleep $((espera * 60))
+          # Un solo pedido con todos los feeds: dos pedidos seguidos hacen que GitHub cancele el que espera
+          # (la concurrencia guarda una sola corrida en cola), y uno de los feeds se quedaba sin repaso.
+          slugs=$(cut -d' ' -f1 pendientes.txt | tr '\n' ' ')
+          gh workflow run publica.yml --ref "${{ github.event.repository.default_branch }}" -f slug="$slugs" -f partes=4 -f repaso=$((n + 1)) \
+            && echo "Repaso $((n + 1)) lanzado para: $slugs" >> "$GITHUB_STEP_SUMMARY"
+
+  # Respaldo sin marco: si «dibujar» o «unir» fallan, la URL del feed no se queda vieja. Para cada feed
+  # de esta corrida que no publicó, se escribe el feed de la tienda tal cual (fotos originales, precios
+  # de hoy) en la misma URL. La próxima corrida buena vuelve a poner las imágenes con marco.
+  respaldo:
+    needs: [recetas, dibujar, unir]
+    if: ${{ always() && needs.recetas.outputs.matriz != '[]' && (needs.dibujar.result != 'success' || needs.unir.result != 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Lo último de la rama (unir pudo haber publicado algún feed y su historial), sin las fotos.
+          ref: ${{ github.ref_name }}
+          sparse-checkout: |
+            auto/*
+            auto/recetas/*
+            auto/recetas/*/*
+            app/js/*
+            motor/*
+            docs/*/*/historial.json
+            docs/*/*/feed.csv
+            docs/*/*/estado.json
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Publicar el feed de la tienda sin marco donde la corrida falló
+        env:
+          FEEDS: ${{ needs.recetas.outputs.feeds }}
+          PROXY_NUBE: https://mkt-sistemas.analytics-data-jg-2025.workers.dev/proxy
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Si ya hay otra corrida en cola o en curso, ella publica: un respaldo ahora solo chocaría
+          # con su subida (2026-11-15). El feed anterior sigue en la URL mientras tanto.
+          otras=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/publica.yml/runs?per_page=20" --jq "[.workflow_runs[] | select(.id != ${GITHUB_RUN_ID} and (.status == \"queued\" or .status == \"in_progress\" or .status == \"pending\" or .status == \"waiting\"))] | length" 2>/dev/null || echo 0)
+          if [ "${otras:-0}" -gt 0 ]; then echo "Hay $otras corrida(s) más nueva(s) en camino: no se publica respaldo"; exit 0; fi
+          SLUGS=$(echo "$FEEDS" | node -e 'let t="";process.stdin.on("data",d=>t+=d).on("end",()=>console.log(JSON.parse(t).map(f=>f.slug).join(" ")))')
+          node motor/respaldo.js $SLUGS || true
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          git add -A docs
+          git diff --cached --quiet && { echo "No hizo falta respaldo"; exit 0; }
+          git commit -m "Respaldo sin marco: $(TZ=America/Lima date '+%Y-%m-%d %H:%M') (Lima)"
+          for intento in 1 2 3 4 5; do
+            git push origin "HEAD:${GITHUB_REF_NAME}" && exit 0
+            sleep $((intento * 10)); git pull -q --rebase --autostash origin "${GITHUB_REF_NAME}" || true
+          done
+          exit 1
