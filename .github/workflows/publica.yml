@@ -329,7 +329,7 @@ jobs:
         continue-on-error: true
         uses: actions/cache/restore@v4
         with:
-          path: ${{ runner.temp }}/almacen
+          path: ${{ runner.temp }}/fotos
           key: almacen-ensayob-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: almacen-ensayob-
       - name: Fotos nuevas de las partes
@@ -344,13 +344,13 @@ jobs:
         continue-on-error: true
         run: |
           feeds=$(find "$RUNNER_TEMP/feeds-ti" -type f ! -name 'ti.json' 2>/dev/null)
-          node motor/almacen.js unir "$RUNNER_TEMP/almacen" "$RUNNER_TEMP/fotos-nuevas" $feeds
+          node motor/almacen.js unir "$RUNNER_TEMP/fotos" "$RUNNER_TEMP/fotos-nuevas" $feeds
       - name: Guardar el almacén para la próxima corrida
         if: steps.juntar.outcome == 'success'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
-          path: ${{ runner.temp }}/almacen
+          path: ${{ runner.temp }}/fotos
           key: almacen-ensayob-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Unir las partes y escribir el CSV
         env:
