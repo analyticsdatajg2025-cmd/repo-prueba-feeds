@@ -1,5 +1,26 @@
 [
  {
+  "cuando": "2026-12-28T18:48:42.139Z",
+  "productos": 1600,
+  "nuevas": 1455,
+  "reusadas": 145,
+  "retiradas": 1455,
+  "borradas": 0,
+  "paso": "Unir",
+  "leidos": 1600,
+  "fuera": {
+   "sin foto": 0,
+   "sin precio": 0,
+   "sin link": 0,
+   "repetidos": 0,
+   "pendientes": 0
+  },
+  "atrasadas": 145,
+  "originales": 0,
+  "ti_modificado": "2026-12-28T17:50:34.000Z",
+  "ti_via": "directo"
+ },
+ {
   "cuando": "2026-12-28T18:41:13.164Z",
   "productos": 1600,
   "nuevas": 216,
