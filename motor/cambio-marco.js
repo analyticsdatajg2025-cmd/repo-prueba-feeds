@@ -1,15 +1,15 @@
 // Reglas del modo «cambio de marco» y de los repasos (I-19, 2026-12-28). Las usa auto/publica.yml
 // (jobs «recetas», «dibujar» y «repasar») y se prueban en pruebas/cambio-marco.test.js.
 //
-// Por qué existe: el cambio de marco After Navidad tardó 1 h 40 min (lazqb1zq) y más de 2 h 30 min
-// (zqa1zq) cuando lo normal eran 10-30 min. La caché de fotos estaba vencida, la tienda corta las
+// Por qué existe: el cambio de marco After Navidad tardó 1 h 40 min (lacuracao) y más de 2 h 30 min
+// (efe) cuando lo normal eran 10-30 min. La caché de fotos estaba vencida, la tienda corta las
 // descargas directas desde GitHub, el tope de nube era el de un día normal (1.500 por corrida), los
 // repasos esperaban 4-15 min entre uno y otro aunque sí avanzaran, y había que lanzar corridas a mano,
 // que chocaban con los repasos en la cola de GitHub. Con estas reglas el cambio de marco corre solo.
 'use strict';
 
-const TOPE_NORMAL = 150; // ensayo: 10 %   // fotos por la nube en una corrida normal (I-15)
-const TOPE_MAX = 2000; // ensayo: 10 %     // nunca más: la cuota gratis de Cloudflare es 100.000 consultas al día
+const TOPE_NORMAL = 1500;   // fotos por la nube en una corrida normal (I-15)
+const TOPE_MAX = 20000;     // nunca más: la cuota gratis de Cloudflare es 100.000 consultas al día
 const VENTANA_MARCO = 24 * 3600e3; // un cambio de marco que no se publicó en 24 h ya no se trata como tal
 const PARTES_MARCO = 16;
 

@@ -218,9 +218,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/fotos
-          key: almacen-ensayob-${{ github.run_id }}-${{ github.run_attempt }}
+          key: almacen-escala-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            almacen-ensayob-
+            almacen-escala-
       - name: Contar el almacén
         env:
           DE_DONDE: ${{ steps.fotos.outputs.cache-matched-key }}
@@ -237,7 +237,7 @@ jobs:
           path: ${{ runner.temp }}/feeds-ti
       - name: Dibujar
         env:
-          LIMITE: ${{ github.event.inputs.limite || '1600' }}  # ensayo
+          LIMITE: ${{ github.event.inputs.limite }}
           FEEDS_LOCAL: ${{ runner.temp }}/feeds-ti
           # Si la tienda corta las fotos a esta máquina, se piden por la nube del sistema (motor/servidor.js).
           PROXY_NUBE: https://mkt-sistemas.analytics-data-jg-2025.workers.dev/proxy
@@ -248,7 +248,7 @@ jobs:
           # Worker que la app y el plan gratuito de Cloudflare da 100.000 consultas al día.
           # `tope_nube` lo sube solo para una corrida pedida a mano (cambio de marco con la caché de fotos vacía,
           # 2026-12-28): ~32.000 fotos entre las dos tiendas siguen dentro del límite diario. Nunca pasa de 20.000.
-          TOPE_NUBE_CORRIDA: 150  # ensayo: 10 %
+          TOPE_NUBE_CORRIDA: 1500
           TOPE_PEDIDO: ${{ github.event.inputs.tope_nube }}
           TOPE_MARCO: ${{ matrix.tarea.tope }}
           REPASO_N: ${{ github.event.inputs.repaso }}
@@ -330,8 +330,8 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/fotos
-          key: almacen-ensayob-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: almacen-ensayob-
+          key: almacen-escala-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: almacen-escala-
       - name: Fotos nuevas de las partes
         continue-on-error: true
         uses: actions/download-artifact@v4
@@ -351,7 +351,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/fotos
-          key: almacen-ensayob-${{ github.run_id }}-${{ github.run_attempt }}
+          key: almacen-escala-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Unir las partes y escribir el CSV
         env:
           FEEDS: ${{ needs.recetas.outputs.feeds }}
