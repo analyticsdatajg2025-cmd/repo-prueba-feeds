@@ -221,7 +221,7 @@ jobs:
           path: ${{ runner.temp }}/feeds-ti
       - name: Dibujar
         env:
-          LIMITE: ${{ github.event.inputs.limite }}
+          LIMITE: ${{ github.event.inputs.limite || '1600' }}  # ensayo: todo con 1.600 productos, repasos incluidos
           FEEDS_LOCAL: ${{ runner.temp }}/feeds-ti
           # Si la tienda corta las fotos a esta máquina, se piden por la nube del sistema (motor/servidor.js).
           PROXY_NUBE: https://mkt-sistemas.analytics-data-jg-2025.workers.dev/proxy
