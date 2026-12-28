@@ -17,13 +17,6 @@ name: Feeds a Pages
 run-name: "${{ github.event.inputs.repaso && format('Repaso {0}: {1}', github.event.inputs.repaso, github.event.inputs.slug) || 'Feeds a Pages' }}"
 
 on:
-  schedule:
-    # Dos veces por hora a propósito: GitHub retrasa o se salta corridas programadas cuando está
-    # cargado (el 2026-09-23 disparó solo 3 de 24 en un día, a las :24, :32 y :14), así que la
-    # elección de qué toca ya no es «la hora exacta» sino «qué hora programada venció y todavía
-    # no se publicó» (ver el job recetas). Cada disparo de más cuesta segundos.
-    - cron: '0 * * * *'
-    - cron: '30 * * * *'
   # «Actualizar ahora» desde el panel «Mis feeds»: el servidor local escribe auto/ahora.json con el
   # feed pedido y empuja. Ese empujón dispara esta corrida al instante, sin secretos ni token.
   push:
